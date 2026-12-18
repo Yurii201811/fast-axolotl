@@ -36,7 +36,7 @@ Each yielded `batch` is a `Dict[str, List[Any]]` keyed by column name.
 | Parameter | Type | Default | Purpose |
 |---|---|---|---|
 | `file_path` | `str` | required | path to file or directory |
-| `dataset_type` | `str` | required | one of `parquet`, `arrow`, `feather`, `csv`, `tsv`, `json`, `jsonl`, `text` |
+| `dataset_type` | `str` | required | one of `auto`, `parquet`, `arrow`, `feather`, `csv`, `tsv`, `json`, `jsonl`, `text`, `hf_dataset` |
 | `batch_size` | `int` | `1000` | rows per yielded batch |
 | `num_threads` | `int` | `4` | worker threads for I/O / decode |
 
@@ -77,6 +77,17 @@ list_supported_formats()
 | HuggingFace dataset | directory with `dataset_info.json` | auto-detected |
 
 All file formats may be transparently `.zst`- or `.gz`-compressed.
+
+### Saved Hugging Face datasets
+
+Pass the directory written by `Dataset.save_to_disk` to
+`streaming_dataset_reader(path, "auto")`. The reader follows `_data_files` in
+`state.json` in order, ignoring unlisted files such as cached transforms.
+If `state.json` is absent, it reads only top-level `data-*-of-*.arrow` files
+in filename order.
+
+For a saved `DatasetDict`, pass a split subdirectory such as `corpus/train`.
+Reading the parent directory raises `ValueError` to avoid mixing splits.
 
 ## CSV and TSV column types
 

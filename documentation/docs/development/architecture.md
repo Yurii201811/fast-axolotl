@@ -180,7 +180,6 @@ Selected dependencies and what they buy us:
 | `zstd` 0.13 / `flate2` 1.0 | ZSTD / Gzip decompression |
 | `csv` 1.3 | CSV parsing |
 | `serde` / `serde_json` 1.0 | JSON parsing |
-| `walkdir` 2.4 | HF dataset directory traversal |
 | `regex` 1.10 | format-detection patterns |
 | `thiserror` 2 | structured `FastAxolotlError` |
 

@@ -57,9 +57,6 @@ flate2 = "1.0"
 # Bytes for efficient memory handling
 bytes = "1.6"
 
-# Walkdir for directory traversal (HF dataset format)
-walkdir = "2.4"
-
 # Regex for pattern matching
 regex = "1.10"
 

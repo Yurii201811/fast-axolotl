@@ -633,3 +633,82 @@ class TestDelimitedAndTextReaders:
             handle.write("one\ntwo\n")
 
         assert self._rows(path, "auto") == {"text": ["one", "two"]}
+
+
+@pytest.mark.skipif(
+    not pytest.importorskip("fast_axolotl").is_available(),
+    reason="Rust extension not available",
+)
+class TestHuggingFaceDatasetReader:
+    @staticmethod
+    def _ids(path, dataset_type="auto"):
+        from fast_axolotl import streaming_dataset_reader
+
+        batches = streaming_dataset_reader(str(path), dataset_type)
+        return [value for batch in batches for value in batch["id"]]
+
+    @staticmethod
+    def _write_arrow_file(path, value):
+        import pyarrow as pa
+
+        table = pa.table({"id": [value]})
+        with pa.ipc.new_file(str(path), table.schema) as writer:
+            writer.write_table(table)
+
+    def test_saved_dataset_ignores_cached_rows(self, tmp_path):
+        from shutil import copyfile
+
+        from datasets import Dataset
+
+        Dataset.from_dict({"id": [1, 2, 3]}).save_to_disk(str(tmp_path))
+        copyfile(next(tmp_path.glob("data-*.arrow")), tmp_path / "cache-abc.arrow")
+
+        assert self._ids(tmp_path) == [1, 2, 3]
+
+    def test_reads_only_listed_files_in_state_order(self, tmp_path):
+        self._write_arrow_file(tmp_path / "first.arrow", 1)
+        self._write_arrow_file(tmp_path / "second.arrow", 2)
+        self._write_arrow_file(tmp_path / "data-00000-of-00001.arrow", 3)
+        state = {
+            "_data_files": [{"filename": "second.arrow"}, {"filename": "first.arrow"}]
+        }
+        (tmp_path / "state.json").write_text(json.dumps(state))
+
+        assert self._ids(tmp_path, "hf_dataset") == [2, 1]
+
+    def test_invalid_state_does_not_fall_back_to_scanning(self, tmp_path):
+        self._write_arrow_file(tmp_path / "data-00000-of-00001.arrow", 1)
+        (tmp_path / "state.json").write_text("{}")
+
+        with pytest.raises(RuntimeError, match="_data_files"):
+            self._ids(tmp_path, "hf_dataset")
+
+    def test_shard_paths_must_stay_in_the_dataset(self, tmp_path):
+        self._write_arrow_file(tmp_path / "other.arrow", 1)
+        dataset = tmp_path / "dataset"
+        dataset.mkdir()
+        state = {"_data_files": [{"filename": "../other.arrow"}]}
+        (dataset / "state.json").write_text(json.dumps(state))
+
+        with pytest.raises(ValueError, match="shard path"):
+            self._ids(dataset, "hf_dataset")
+
+    def test_without_state_only_reads_top_level_shards(self, tmp_path):
+        (tmp_path / "dataset_info.json").write_text("{}")
+        self._write_arrow_file(tmp_path / "data-00001-of-00002.arrow", 2)
+        self._write_arrow_file(tmp_path / "data-00000-of-00002.arrow", 1)
+        self._write_arrow_file(tmp_path / "cache-abc.arrow", 3)
+        (tmp_path / "train").mkdir()
+        self._write_arrow_file(tmp_path / "train" / "data-00000-of-00001.arrow", 4)
+        (tmp_path / "list-of-files.txt").write_text("not Arrow")
+
+        assert self._ids(tmp_path) == [1, 2]
+
+    @pytest.mark.parametrize("dataset_type", ["auto", "hf_dataset"])
+    def test_dataset_dict_requires_a_split(self, tmp_path, dataset_type):
+        (tmp_path / "dataset_dict.json").write_text('{"splits": ["train"]}')
+        (tmp_path / "train").mkdir()
+        self._write_arrow_file(tmp_path / "train" / "data-00000-of-00001.arrow", 1)
+
+        with pytest.raises(ValueError, match="DatasetDict.*split subdirectory"):
+            self._ids(tmp_path, dataset_type)

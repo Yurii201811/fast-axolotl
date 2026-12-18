@@ -25,7 +25,7 @@ keys are column names and the values are batch-sized columns.
 | Parameter | Type | Default | Notes |
 |---|---|---|---|
 | `file_path` | `str` | required | file or directory path |
-| `dataset_type` | `str` | required | one of `parquet`, `arrow`, `feather`, `csv`, `json`, `jsonl`, `text` |
+| `dataset_type` | `str` | required | one of `auto`, `parquet`, `arrow`, `feather`, `csv`, `tsv`, `json`, `jsonl`, `text`, `hf_dataset` |
 | `batch_size` | `int` | `1000` | rows per yielded batch |
 | `num_threads` | `int` | `4` | worker threads for I/O / decode |
 

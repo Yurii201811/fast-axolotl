@@ -10,7 +10,7 @@ use pyo3::IntoPyObjectExt;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::runtime::Runtime;
@@ -231,6 +231,13 @@ fn detect_format(file_path: &str) -> PyResult<(String, Option<String>)> {
 // =============================================================================
 
 fn detect_format_and_compression(file_path: &str) -> (&'static str, Option<&'static str>) {
+    let dir = Path::new(file_path);
+    if dir.is_dir()
+        && (dir.join("dataset_info.json").is_file() || dir.join("dataset_dict.json").is_file())
+    {
+        return ("hf_dataset", None);
+    }
+
     let path = file_path.to_lowercase();
 
     // Check for compression first
@@ -261,14 +268,6 @@ fn detect_format_and_compression(file_path: &str) -> (&'static str, Option<&'sta
         "json"
     } else if base_path.ends_with(".txt") {
         "text"
-    } else if Path::new(file_path).is_dir() {
-        // Check if it's a HuggingFace dataset directory
-        let dataset_info = Path::new(file_path).join("dataset_info.json");
-        if dataset_info.exists() {
-            "hf_dataset"
-        } else {
-            "json" // Default fallback
-        }
     } else {
         "json" // Default fallback
     };
@@ -437,6 +436,7 @@ fn streaming_dataset_reader(
             }
             Ok(py_list.into())
         }
+        Err(e @ FastAxolotlError::InvalidArgument { .. }) => Err(e.into()),
         Err(e) => Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
             e.to_string(),
         )),
@@ -863,37 +863,78 @@ async fn read_json_from_reader<R: Read>(
 // HuggingFace Arrow Dataset Reader
 // =============================================================================
 
+fn hf_dataset_shards(dir: &Path) -> Result<Vec<PathBuf>, FastAxolotlError> {
+    #[derive(serde::Deserialize)]
+    struct DatasetState {
+        _data_files: Vec<Shard>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Shard {
+        filename: PathBuf,
+    }
+
+    if dir.join("dataset_dict.json").try_exists()? {
+        return Err(FastAxolotlError::InvalidArgument {
+            message: "Cannot read a DatasetDict directly. Pass a split subdirectory instead."
+                .into(),
+        });
+    }
+
+    let mut files = Vec::new();
+    let state = dir.join("state.json");
+    if state.try_exists()? {
+        let state: DatasetState = serde_json::from_reader(BufReader::new(File::open(state)?))?;
+        for shard in state._data_files {
+            use std::path::Component;
+            if !shard
+                .filename
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            {
+                return Err(FastAxolotlError::InvalidArgument {
+                    message: format!(
+                        "Invalid shard path in state.json: {}",
+                        shard.filename.display()
+                    ),
+                });
+            }
+            files.push(dir.join(shard.filename));
+        }
+        return Ok(files);
+    }
+
+    // Without a manifest, only consider top-level data-*-of-*.arrow shards.
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|s| s.strip_prefix("data-"))
+            .is_some_and(|s| s.contains("-of-") && s.ends_with(".arrow"))
+            && entry.file_type()?.is_file()
+        {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 async fn read_hf_dataset_streaming(
     dir_path: &str,
     batch_size: usize,
     _num_threads: usize,
 ) -> Result<Vec<HashMap<String, Vec<PyObject>>>, FastAxolotlError> {
-    use arrow::ipc::reader::FileReader;
-    use walkdir::WalkDir;
+    use arrow::ipc::reader::{FileReader, StreamReader};
+    use arrow::record_batch::RecordBatchReader;
 
     let dir = Path::new(dir_path);
     if !dir.is_dir() {
         return Err(format!("{} is not a directory", dir_path).into());
     }
 
-    // Find all arrow files in the directory
-    let mut arrow_files: Vec<_> = WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let path = e.path();
-            path.is_file()
-                && (
-                    path.extension().is_some_and(|ext| ext == "arrow")
-                        || path.to_string_lossy().contains("-of-")
-                    // HF shard naming pattern
-                )
-        })
-        .map(|e| e.path().to_path_buf())
-        .collect();
-
-    // Sort to ensure consistent ordering
-    arrow_files.sort();
+    let arrow_files = hf_dataset_shards(dir)?;
 
     if arrow_files.is_empty() {
         return Err(format!("No arrow files found in {}", dir_path).into());
@@ -902,8 +943,13 @@ async fn read_hf_dataset_streaming(
     let mut batches = Vec::new();
 
     for arrow_file in arrow_files {
-        let file = File::open(&arrow_file)?;
-        let reader = FileReader::try_new(file, None)?;
+        let mut file = BufReader::new(File::open(&arrow_file)?);
+        // save_to_disk writes Arrow IPC streams, which start with a continuation marker.
+        let reader: Box<dyn RecordBatchReader> = if file.fill_buf()?.starts_with(&[0xff; 4]) {
+            Box::new(StreamReader::try_new(file, None)?)
+        } else {
+            Box::new(FileReader::try_new(file, None)?)
+        };
 
         for record_batch in reader {
             let record_batch = record_batch?;
