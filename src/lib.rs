@@ -523,52 +523,114 @@ async fn read_parquet_streaming(
 // Arrow IPC Reader (with compression support)
 // =============================================================================
 
+/// Magic bytes at the start of an Arrow IPC *file* (random access format).
+/// Arrow IPC *stream* data, which `datasets.Dataset.save_to_disk` writes, has
+/// no such header and no footer, so it must be read with a `StreamReader`.
+const ARROW_FILE_MAGIC: &[u8] = b"ARROW1";
+
+/// Read every record batch from Arrow IPC data in either the file or the
+/// stream format, detected from the leading magic bytes.
+fn read_arrow_ipc_batches<R: Read + std::io::Seek>(
+    mut source: R,
+) -> Result<Vec<arrow::array::RecordBatch>, FastAxolotlError> {
+    use arrow::ipc::reader::{FileReader, StreamReader};
+    use std::io::SeekFrom;
+
+    let mut magic = [0u8; 6];
+    let mut filled = 0;
+    while filled < magic.len() {
+        let n = source.read(&mut magic[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    source.seek(SeekFrom::Start(0))?;
+
+    if filled == magic.len() && magic == ARROW_FILE_MAGIC {
+        FileReader::try_new(source, None)?
+            .map(|batch| batch.map_err(FastAxolotlError::from))
+            .collect()
+    } else {
+        StreamReader::try_new(BufReader::new(source), None)?
+            .map(|batch| batch.map_err(FastAxolotlError::from))
+            .collect()
+    }
+}
+
+/// Regroups Arrow record batches into batches of exactly `batch_size` rows
+/// (the last one may be shorter), so Arrow sources batch like the other readers
+/// regardless of how the writer chunked the data.
+struct RowRebatcher {
+    batch_size: usize,
+    pending: Vec<arrow::array::RecordBatch>,
+    pending_rows: usize,
+    out: Vec<HashMap<String, Vec<PyObject>>>,
+}
+
+impl RowRebatcher {
+    fn new(batch_size: usize) -> Self {
+        Self {
+            batch_size,
+            pending: Vec::new(),
+            pending_rows: 0,
+            out: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, batch: &arrow::array::RecordBatch) -> Result<(), FastAxolotlError> {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let take = (self.batch_size - self.pending_rows).min(batch.num_rows() - offset);
+            self.pending.push(batch.slice(offset, take));
+            self.pending_rows += take;
+            offset += take;
+            if self.pending_rows == self.batch_size {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), FastAxolotlError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let schema = self.pending[0].schema();
+        let combined = arrow::compute::concat_batches(&schema, &self.pending)?;
+        self.out.push(record_batch_to_hashmap(&combined)?);
+        self.pending.clear();
+        self.pending_rows = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<HashMap<String, Vec<PyObject>>>, FastAxolotlError> {
+        self.flush()?;
+        Ok(self.out)
+    }
+}
+
 async fn read_arrow_streaming(
     file_path: &str,
     compression: Option<&str>,
     batch_size: usize,
     _num_threads: usize,
 ) -> Result<Vec<HashMap<String, Vec<PyObject>>>, FastAxolotlError> {
-    use arrow::ipc::reader::FileReader;
-
-    let mut batches = Vec::new();
-
-    if let Some(comp) = compression {
+    let record_batches = if let Some(comp) = compression {
         let mut reader = CompressedReader::new(file_path, Some(comp))?;
         let mut decompressed = Vec::new();
         reader.read_to_end(&mut decompressed)?;
-
-        // Use Cursor for Arrow IPC which works with Read + Seek
-        let cursor = std::io::Cursor::new(decompressed);
-        let arrow_reader = FileReader::try_new(cursor, None)?;
-
-        for record_batch in arrow_reader {
-            let record_batch = record_batch?;
-            let batch_data = record_batch_to_hashmap(&record_batch)?;
-            batches.push(batch_data);
-
-            if batches.len() >= batch_size {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        read_arrow_ipc_batches(std::io::Cursor::new(decompressed))?
     } else {
-        let file = File::open(file_path)?;
-        let reader = FileReader::try_new(file, None)?;
+        read_arrow_ipc_batches(File::open(file_path)?)?
+    };
 
-        for record_batch in reader {
-            let record_batch = record_batch?;
-            let batch_data = record_batch_to_hashmap(&record_batch)?;
-            batches.push(batch_data);
-
-            if batches.len() >= batch_size {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+    let mut rebatcher = RowRebatcher::new(batch_size);
+    for record_batch in &record_batches {
+        rebatcher.push(record_batch)?;
+        tokio::task::yield_now().await;
     }
-
-    Ok(batches)
+    rebatcher.finish()
 }
 
 // =============================================================================
@@ -926,9 +988,6 @@ async fn read_hf_dataset_streaming(
     batch_size: usize,
     _num_threads: usize,
 ) -> Result<Vec<HashMap<String, Vec<PyObject>>>, FastAxolotlError> {
-    use arrow::ipc::reader::{FileReader, StreamReader};
-    use arrow::record_batch::RecordBatchReader;
-
     let dir = Path::new(dir_path);
     if !dir.is_dir() {
         return Err(format!("{} is not a directory", dir_path).into());
@@ -940,34 +999,16 @@ async fn read_hf_dataset_streaming(
         return Err(format!("No arrow files found in {}", dir_path).into());
     }
 
-    let mut batches = Vec::new();
+    let mut rebatcher = RowRebatcher::new(batch_size);
 
     for arrow_file in arrow_files {
-        let mut file = BufReader::new(File::open(&arrow_file)?);
-        // save_to_disk writes Arrow IPC streams, which start with a continuation marker.
-        let reader: Box<dyn RecordBatchReader> = if file.fill_buf()?.starts_with(&[0xff; 4]) {
-            Box::new(StreamReader::try_new(file, None)?)
-        } else {
-            Box::new(FileReader::try_new(file, None)?)
-        };
-
-        for record_batch in reader {
-            let record_batch = record_batch?;
-            let batch_data = record_batch_to_hashmap(&record_batch)?;
-            batches.push(batch_data);
-
-            if batches.len() >= batch_size {
-                break;
-            }
+        for record_batch in read_arrow_ipc_batches(File::open(&arrow_file)?)? {
+            rebatcher.push(&record_batch)?;
             tokio::task::yield_now().await;
-        }
-
-        if batches.len() >= batch_size {
-            break;
         }
     }
 
-    Ok(batches)
+    rebatcher.finish()
 }
 
 // =============================================================================
